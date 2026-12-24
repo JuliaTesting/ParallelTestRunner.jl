@@ -4,41 +4,57 @@ const ID_COUNTER = Threads.Atomic{Int}(1)
 struct PTRWorker <: Malt.AbstractWorker
     w::Malt.Worker
     io::Lockable{IOBuffer, ReentrantLock}
+    stdio_tasks::Vector{Task}
     id::Int
 end
 
 function PTRWorker(; exename=Base.julia_cmd()[1], exeflags=String[], env=String[])
     io = Lockable(IOBuffer())
     wrkr = Malt.Worker(; exename, exeflags, env, monitor_stdout=false, monitor_stderr=false)
-    stdio_loop(wrkr, io)
+    stdio_tasks = stdio_loop(wrkr, io)
     id = Threads.atomic_add!(ID_COUNTER, 1)
-    return PTRWorker(wrkr, io, id)
+    return PTRWorker(wrkr, io, stdio_tasks, id)
 end
 
 
-# Adapted from `Malt._stdio_loop`, used by PTRWorker
+# Adapted from `Malt._stdio_loop`, used by PTRWorker. Reads until the worker closes its streams,
+# so that the last output of a worker that exits isn't lost.
 function stdio_loop(worker::Malt.Worker, io::Lockable)
-    Threads.@spawn while !eof(worker.stdout) && Malt.isrunning(worker)
-        try
-            bytes = readavailable(worker.stdout)
-            @lock io write(io[], bytes)
-        catch
-            break
+    # only the worker should hold the write ends, or reading never gets to the end
+    close(worker.stdout.in)
+    close(worker.stderr.in)
+
+    function read_loop(stream)
+        while !eof(stream)
+            try
+                bytes = readavailable(stream)
+                @lock io write(io[], bytes)
+            catch
+                break
+            end
         end
     end
-    Threads.@spawn while !eof(worker.stderr) && Malt.isrunning(worker)
-        try
-            bytes = readavailable(worker.stderr)
-            @lock io write(io[], bytes)
-        catch
-            break
-        end
-    end
+    return [Threads.@spawn(read_loop(stream)) for stream in (worker.stdout, worker.stderr)]
 end
 
 worker_id(wrkr::PTRWorker) = wrkr.id
 Malt.isrunning(wrkr::PTRWorker) = Malt.isrunning(wrkr.w)
 Malt.stop(wrkr::PTRWorker) = Malt.stop(wrkr.w)
+
+# Thrown when a worker fails before it can run tests. The worker's output often has the only
+# explanation, e.g., when a package fails to precompile.
+struct WorkerStartupException <: Exception
+    exception::Exception
+    output::String
+end
+
+function Base.showerror(io::IO, err::WorkerStartupException)
+    print(io, "Failed to start a test worker: ")
+    showerror(io, err.exception)
+    if !isempty(err.output)
+        print(io, "\n\nOutput of the worker:\n", err.output)
+    end
+end
 
 
 function test_exe(color::Bool=false)
@@ -103,12 +119,27 @@ function addworker(;
     # Malt already sets OPENBLAS_NUM_THREADS to 1
     push!(worker_env, "OPENBLAS_NUM_THREADS" => "1")
     wrkr = PTRWorker(; exename, exeflags, env = worker_env)
-    # make ParallelTestRunner available to `init_worker_code`; users commonly
-    # need it to reference `AbstractTestRecord`, `execute`, etc. when defining
-    # custom record types.
-    Malt.remote_eval_wait(Main, wrkr.w, :(import ParallelTestRunner))
-    if init_worker_code != :()
-        Malt.remote_eval_wait(Main, wrkr.w, init_worker_code)
+    try
+        # make ParallelTestRunner available to `init_worker_code`; users commonly
+        # need it to reference `AbstractTestRecord`, `execute`, etc. when defining
+        # custom record types.
+        Malt.remote_eval_wait(Main, wrkr.w, :(import ParallelTestRunner))
+        if init_worker_code != :()
+            Malt.remote_eval_wait(Main, wrkr.w, init_worker_code)
+        end
+    catch err
+        try
+            Malt.stop(wrkr)
+        catch stop_err
+            # don't hide the original error if the connection to the worker is broken
+            kill(wrkr.w, Base.SIGKILL)
+            stop_err isa InterruptException && rethrow()
+        end
+        err isa InterruptException && rethrow()
+        # a process started by the worker can keep its streams open, so don't wait forever
+        timedwait(() -> all(istaskdone, wrkr.stdio_tasks), 5)
+        output = @lock wrkr.io String(take!(wrkr.io[]))
+        throw(WorkerStartupException(err, output))
     end
     return wrkr
 end

@@ -156,6 +156,37 @@ end
     @test !contains(str, "FAILURE")
 end
 
+@testset "worker startup failure" begin
+    children = _count_child_pids()
+    for (failure, message) in (:(error("cannot initialize")) => "cannot initialize",
+                               :(exit(1)) => "TerminatedWorkerException")
+        init_worker_code = quote
+            println(stdout, "some output")
+            println(stderr, "the actual cause")
+            $failure
+        end
+        err = try
+            runtests(ParallelTestRunner, ["--jobs=1"]; testsuite=Dict("a" => :( @test true )),
+                     init_worker_code, stdout=devnull, stderr=devnull)
+        catch err
+            err
+        end
+        @test err isa TaskFailedException
+        str = sprint(showerror, err)
+        @test contains(str, message)
+        @test contains(str, "some output")
+        @test contains(str, "the actual cause")
+    end
+    # the failed workers are stopped
+    @test _count_child_pids() == children
+
+    # when a worker exits, all of its output has been read
+    wrkr = addworker(init_worker_code = :(println("last output"); atexit(() -> println("goodbye"))))
+    ParallelTestRunner.Malt.stop(wrkr)
+    @test timedwait(() -> all(istaskdone, wrkr.stdio_tasks), 10) === :ok
+    @test @lock(wrkr.io, String(take!(wrkr.io[]))) == "last output\ngoodbye\n"
+end
+
 @testset "quickfail" begin
     # To test that `--quickfail` does its job, we want to launch tests with one job, with
     # the failing one launched as first: we should observe that the successful ones are
